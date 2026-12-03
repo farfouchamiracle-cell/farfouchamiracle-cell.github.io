@@ -1,0 +1,61 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function uid() { return request.auth.uid; }
+    function teamPath(t) { return /databases/$(database)/documents/teams/$(t); }
+    function isMember(t) { return signedIn() && exists(/databases/$(database)/documents/teams/$(t)/users/$(uid())); }
+    function isAdmin(t) { return isMember(t) && get(/databases/$(database)/documents/teams/$(t)/users/$(uid())).data.role == 'admin'; }
+    function isOwner(t) { return signedIn() && get(teamPath(t)).data.ownerUid == uid(); }
+
+    // كل واحد يشوف ويعدل البروفايل بتاعه بس
+    match /profiles/{userId} {
+      allow read, write: if signedIn() && uid() == userId;
+    }
+
+    // كود الدخول: أي حد مسجل يقدر يجيب كود معين (مش يعرض كل الأكواد)
+    match /joinCodes/{code} {
+      allow get: if signedIn();
+      allow create: if signedIn() && isOwner(request.resource.data.teamId);
+      allow update, delete: if signedIn() && isAdmin(resource.data.teamId);
+    }
+
+    match /teams/{teamId} {
+      allow read: if isMember(teamId);
+      allow create: if signedIn() && request.resource.data.ownerUid == uid();
+      allow update: if isAdmin(teamId) && request.resource.data.ownerUid == resource.data.ownerUid;
+      allow delete: if false;
+
+      // أعضاء الأبلكيشن والصلاحيات
+      match /users/{userId} {
+        allow read: if isMember(teamId);
+        // صاحب الفريق بيضيف نفسه قائد، والباقي بيدخلوا "عضو" بس وبكود صحيح
+        allow create: if signedIn() && uid() == userId && (
+          (request.resource.data.role == 'admin' && isOwner(teamId)) ||
+          (request.resource.data.role == 'member' &&
+            get(/databases/$(database)/documents/joinCodes/$(request.resource.data.code)).data.teamId == teamId)
+        );
+        // العضو يغير اسمه بس، والقائد يغير الصلاحية (إلا صاحب الفريق)
+        allow update: if (uid() == userId && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name']))
+                      || (isAdmin(teamId) && userId != get(teamPath(teamId)).data.ownerUid);
+        allow delete: if uid() == userId || (isAdmin(teamId) && userId != get(teamPath(teamId)).data.ownerUid);
+      }
+
+      // حاجات القادة بس اللي يعدلوها، والكل يشوفها
+      match /{col}/{docId} {
+        allow read: if isMember(teamId) && col != 'feedback';
+        allow write: if (col in ['hymns', 'roster', 'recurring', 'events', 'plan'] && isAdmin(teamId))
+                     || (col in ['sessions', 'prayers', 'ideas'] && isMember(teamId));
+      }
+
+      // الاقتراحات والشكاوى: القادة واللي كتبها بس
+      match /feedback/{fid} {
+        allow read: if isAdmin(teamId) || (isMember(teamId) && resource.data.by == uid());
+        allow create: if isMember(teamId) && request.resource.data.by == uid();
+        allow update: if isAdmin(teamId);
+        allow delete: if isAdmin(teamId) || (isMember(teamId) && resource.data.by == uid());
+      }
+    }
+  }
+}
